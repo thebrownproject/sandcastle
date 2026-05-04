@@ -89,6 +89,23 @@ Make any open issue across any of my GitHub repos automatically picked up by an 
 | `type:polish` | You / planning agent | Third priority — UX, docs, error messages |
 | `type:refactor` | You / planning agent | Lowest priority — internal cleanup |
 
+## Constraints
+
+The central `.sandcastle/` template is a single Dockerfile that runs every dispatched job. This works only when all target repos share a tech stack.
+
+For v1, the daemon assumes:
+
+- All target repos are Node-based (have `package.json`, support `npm install`).
+- Repos use compatible Node versions (the central Dockerfile pins one).
+
+If a target repo doesn't fit (Python, Rust, Go, monorepo with non-Node deps), the run fails at `npm install` or `npm test`. The daemon catches the exit code and labels the issue `needs-info` with the error excerpt — no silent failure.
+
+**Future paths to multi-stack support** (not in v1):
+
+- Auto-detect stack on clone (`pyproject.toml` → Python image, `Cargo.toml` → Rust image) — daemon picks from a small set of pre-built stack templates.
+- Per-repo opt-in: if the cloned repo has its own `.sandcastle/`, use that instead of the central one.
+- Devcontainer reuse: detect `.devcontainer/devcontainer.json` and build from it.
+
 ## Locked-in decisions
 
 | Decision | Choice |
@@ -112,6 +129,70 @@ Make any open issue across any of my GitHub repos automatically picked up by an 
 |---|---|---|
 | Auth | **Classic PAT with `repo` scope** | 5-min setup vs 30 for App; solo use, no team attribution concerns; can swap to App later without daemon rewrite |
 | Ordering tier names | **`type:bug` > `type:tracer` > `type:polish` > `type:refactor`** | Mirrors the priority order already baked into `simple-loop` and `sequential-reviewer` prompts |
+
+## Secrets and authentication
+
+The same GitHub PAT is used by the daemon (on tower host) and the agent (inside the Docker container).
+
+**Storage:**
+
+- `~/sandcastle-config/.sandcastle/.env` holds `GITHUB_TOKEN=ghp_...` and `ANTHROPIC_API_KEY=sk-ant-...`.
+- File is `chmod 600`, owned by the daemon's user. Not committed to any repo.
+
+**Flow:**
+
+1. Daemon reads `GITHUB_TOKEN` from env at startup; `gh` shell-outs auto-pick it up.
+2. Sandcastle's built-in env resolver loads `.sandcastle/.env` and forwards `GITHUB_TOKEN` and `ANTHROPIC_API_KEY` into the container via the agent provider's env merge.
+3. Inside the container, `gh` and Claude Code both read tokens from env.
+
+**PAT scope:** classic PAT with `repo` only. No `workflow`, `admin:org`, etc.
+
+**Rotation:** edit `.env`, run `systemctl restart sandcastle-daemon`. In-flight container finishes with the old token; the next dispatch uses the new one.
+
+## Failure modes and recovery
+
+| Failure | Detection | Recovery |
+|---|---|---|
+| Daemon crashes mid-run | systemd auto-restarts the unit; `in-progress` label orphaned | Startup sweep (see below) resets stale locks |
+| Run hangs (idle agent) | Sandcastle's `idleTimeoutSeconds: 600` triggers | Run exits non-zero; daemon labels `needs-info` |
+| `npm install` fails | Sandcastle hook returns non-zero | Daemon labels `needs-info` with install-error excerpt as a comment |
+| All 3 iterations exhaust without completion signal | Implementer never emits `<promise>COMPLETE</promise>` | Whatever was committed is pushed; label `needs-info` so you can inspect |
+| Reviewer flags blockers | Reviewer agent posts findings | Branch pushed; label `ready-for-human` — findings already visible in thread |
+| GitHub API rate limit | `gh` returns 429 / `X-RateLimit-Remaining: 0` | Backoff polling to 5 min; resume 30 s after the limit window resets |
+| Tower loses network | `gh` shell-outs fail | Exponential backoff (10 s, 30 s, 1 m, 5 m); if all fail, sleep until next poll |
+
+**Stale lock cleanup** runs on daemon startup and every 10 minutes:
+
+- Query `gh search issues label:in-progress`.
+- For each result: if `in-progress` was applied >1 h ago and there's no live `npx tsx` process for that issue on the tower, reset to `ready-for-agent` and post a comment explaining the auto-reset.
+
+**Manual override:** removing the `in-progress` label by hand makes the daemon re-pick the issue on the next cycle.
+
+## Cost guardrails
+
+| Guardrail | Default | Rationale |
+|---|---|---|
+| Max issues dispatched per day | 20 | Hard cap against runaway labeling burning tokens overnight |
+| Max implementer iterations | 3 | Caps per-issue token cost |
+| Idle timeout | 600 s (Sandcastle default) | Stops a stuck agent from accruing cost |
+| Concurrency | 1 | Implicit cap — only one run at a time |
+
+**No per-token tracking in v1.** Set Anthropic billing alerts at the API level for a hard ceiling.
+
+**Future:** parse `result.iterations[*].usage` from each Sandcastle run, sum daily, refuse dispatch when a configured budget is crossed.
+
+## Logging and observability
+
+| Log source | Location | How to read |
+|---|---|---|
+| Daemon stdout/stderr | systemd journal | `journalctl -u sandcastle-daemon -f` |
+| Per-issue Sandcastle log | `~/sandcastle-config/logs/issue-{N}-{ts}.log` | `tail -f` while live; archived after the run |
+| Agent transcript | Sandcastle session capture | `~/.claude/projects/<encoded>/sessions/<id>.jsonl` |
+| Container stdout/stderr | Docker | `docker logs <container>` while running; cleared on teardown |
+
+**On-issue visibility:** the chatty comment thread is the user-facing log — every state transition appears there. Tower-side logs are for debugging when GitHub shows something unexpected.
+
+**Log rotation:** `logrotate` config rotates `~/sandcastle-config/logs/*.log` weekly, keeps 4 weeks. systemd journal is bounded by its default config.
 
 ## What this is NOT
 
